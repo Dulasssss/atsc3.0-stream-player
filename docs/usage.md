@@ -7,8 +7,8 @@
 以下命令适用于 Ubuntu 22.04 x86_64。
 
 ```bash
-git clone https://github.com/Dulasssss/atsc3.0-steam-player.git
-cd atsc3.0-steam-player
+git clone https://github.com/Dulasssss/atsc3.0-stream-player.git
+cd atsc3.0-stream-player
 sudo apt-get install build-essential cmake ninja-build pkg-config curl ca-certificates \
   libpcap-dev libpcre2-dev libxml2-dev libssl-dev zlib1g-dev
 bash scripts/build-linux.sh
