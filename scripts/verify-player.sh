@@ -44,7 +44,7 @@ PY
         --out "$out/$protocol.mp4" --max-seconds 20 2> "$out/$protocol-extract.log"
     ffprobe -v error -show_streams -show_format -of json "$out/$protocol.mp4" > "$out/$protocol-ffprobe.json"
 
-    "$cli" play "$path" --service "$service" --bsid "$bsid" --stdout --fast --max-seconds 20 \
+    "$cli" play "$path" --service "$service" --bsid "$bsid" --fast --max-seconds 20 \
         2> "$out/$protocol-stream.log" |
         ffmpeg -nostdin -hide_banner -nostats -xerror -f mov -i pipe:0 -map 0:v:0 -an \
             -progress "$out/$protocol-progress.txt" -f null - > "$out/$protocol-ffmpeg.log" 2>&1

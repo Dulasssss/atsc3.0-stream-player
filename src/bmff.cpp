@@ -120,6 +120,10 @@ std::optional<uint64_t> decodeTime(const Bytes& bytes, const Box& field) {
 
 bool videoInit(Bytes& bytes, uint32_t* selectedTrack) { return mediaInit(bytes, selectedTrack, "vide"); }
 bool audioInit(Bytes& bytes, uint32_t* selectedTrack) { return mediaInit(bytes, selectedTrack, "soun"); }
+bool textInit(Bytes& bytes, uint32_t* selectedTrack) {
+    return mediaInit(bytes, selectedTrack, "subt") || mediaInit(bytes, selectedTrack, "text") ||
+           mediaInit(bytes, selectedTrack, "sbtl");
+}
 
 bool mediaSegment(const Bytes& bytes) {
     bool moof = false;
@@ -133,7 +137,7 @@ bool mediaSegment(const Bytes& bytes) {
     return moof && mdat && pos == bytes.size();
 }
 
-std::optional<Bytes> mergeRouteInit(const Bytes& video, const Bytes& audio, uint32_t audioTrack,
+std::optional<Bytes> mergeTrackInit(const Bytes& video, const Bytes& audio, uint32_t audioTrack,
                                     uint32_t& outputAudioTrack) {
     const auto vm = find(video, 0, video.size(), "moov");
     const auto am = find(audio, 0, audio.size(), "moov");
@@ -209,7 +213,7 @@ std::optional<Bytes> mergeRouteInit(const Bytes& video, const Bytes& audio, uint
     return result;
 }
 
-std::optional<uint32_t> routeTimescale(const Bytes& init, uint32_t track) {
+std::optional<uint32_t> trackTimescale(const Bytes& init, uint32_t track) {
     const auto moov = find(init, 0, init.size(), "moov");
     if (!moov) return {};
     size_t pos = moov->body;
@@ -230,6 +234,48 @@ std::optional<uint32_t> routeTimescale(const Bytes& init, uint32_t track) {
         pos = entry->end;
     }
     return {};
+}
+
+bool isolateTrack(Bytes& init, uint32_t track) {
+    const auto moov = find(init, 0, init.size(), "moov");
+    if (!moov || moov->body - moov->at != 8) return false;
+    Bytes isolated;
+    append(isolated, init, 0, moov->body);
+    bool found = false;
+    size_t pos = moov->body;
+    while (auto entry = box(init, pos, moov->end)) {
+        pos = entry->end;
+        if (entry->type == "trak") {
+            const auto id = trackIdOffset(init, *entry);
+            if (!id) return false;
+            if (read32(init.data() + *id) != track) continue;
+            if (found) return false;
+            found = true;
+        }
+        if (entry->type != "mvex") {
+            append(isolated, init, entry->at, entry->end);
+            continue;
+        }
+        if (entry->body - entry->at != 8) return false;
+        const auto mvex = isolated.size();
+        append(isolated, init, entry->at, entry->body);
+        size_t next = entry->body;
+        while (auto inside = box(init, next, entry->end)) {
+            next = inside->end;
+            if (inside->type == "trex") {
+                if (inside->end - inside->body < 24) return false;
+                if (read32(init.data() + inside->body + 4) != track) continue;
+            }
+            append(isolated, init, inside->at, inside->end);
+        }
+        if (next != entry->end) return false;
+        put32(isolated, mvex, isolated.size() - mvex);
+    }
+    if (!found || pos != moov->end) return false;
+    put32(isolated, moov->at, isolated.size() - moov->at);
+    append(isolated, init, moov->end, init.size());
+    init = std::move(isolated);
+    return true;
 }
 
 std::optional<uint64_t> routeDecodeTime(const Bytes& segment, uint32_t track) {
@@ -283,34 +329,46 @@ bool prepareRouteSegment(Bytes& bytes, uint32_t track, uint32_t outputTrack, uin
     return true;
 }
 
-std::optional<Fragment> mmtFragment(Bytes header, uint32_t videoTrackId) {
+std::optional<Fragment> mmtFragment(Bytes header, uint32_t trackId, const Bytes& init) {
     auto moof = box(header, 0, header.size());
     if (!moof || moof->type != "moof") return {};
     auto mdat = box(header, moof->end, header.size(), true);
     if (!mdat || mdat->type != "mdat" || mdat->body != header.size()) return {};
 
     // An MPU can carry an additional hint track in the same moof. Only the
-    // selected video track has corresponding MFUs in this output stream.
-    if (moof->body != 8 || !videoTrackId) return {};
-    Bytes videoHeader(header.begin(), header.begin() + moof->body);
+    // selected media track has corresponding MFUs in this output stream.
+    if (moof->body != 8 || !trackId) return {};
+    Bytes mediaHeader(header.begin(), header.begin() + moof->body);
     size_t next = moof->body;
-    bool foundVideo = false;
+    bool foundTrack = false;
     while (auto item = box(header, next, moof->end)) {
         bool keep = item->type != "traf";
         if (!keep) {
             const auto tfhd = child(header, *item, "tfhd");
             if (!tfhd || tfhd->end - tfhd->body < 8) return {};
-            keep = read32(header.data() + tfhd->body + 4) == videoTrackId;
-            if (keep && foundVideo) return {};
-            foundVideo |= keep;
+            keep = read32(header.data() + tfhd->body + 4) == trackId;
+            if (keep && foundTrack) return {};
+            foundTrack |= keep;
         }
-        if (keep) videoHeader.insert(videoHeader.end(), header.begin() + item->at, header.begin() + item->end);
+        if (keep && item->type == "traf" && !child(header, *item, "tfdt")) {
+            // An MPU timestamp descriptor can supply the origin even if its movie metadata omitted tfdt.
+            const auto tfhd = child(header, *item, "tfhd");
+            if (!tfhd || item->body - item->at != 8) return {};
+            const size_t trafOffset = mediaHeader.size();
+            append(mediaHeader, header, item->at, tfhd->end);
+            const uint8_t tfdt[] = {0, 0, 0, 20, 't', 'f', 'd', 't', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            mediaHeader.insert(mediaHeader.end(), std::begin(tfdt), std::end(tfdt));
+            append(mediaHeader, header, tfhd->end, item->end);
+            put32(mediaHeader, trafOffset, mediaHeader.size() - trafOffset);
+        } else if (keep) {
+            append(mediaHeader, header, item->at, item->end);
+        }
         next = item->end;
     }
-    if (!foundVideo || next != moof->end) return {};
-    put32(videoHeader, 0, videoHeader.size());
-    videoHeader.insert(videoHeader.end(), header.begin() + mdat->at, header.end());
-    header = std::move(videoHeader);
+    if (!foundTrack || next != moof->end) return {};
+    put32(mediaHeader, 0, mediaHeader.size());
+    append(mediaHeader, header, mdat->at, header.size());
+    header = std::move(mediaHeader);
     moof = box(header, 0, header.size());
     mdat = box(header, moof->end, header.size(), true);
     const auto mfhd = child(header, *moof, "mfhd");
@@ -319,10 +377,7 @@ std::optional<Fragment> mmtFragment(Bytes header, uint32_t videoTrackId) {
         find(header, traf->end, moof->end, "traf")) return {};
     const auto tfhd = child(header, *traf, "tfhd");
     const auto tfdt = child(header, *traf, "tfdt");
-    const auto trun = child(header, *traf, "trun");
-    if (!tfhd || !tfdt || !trun || tfhd->end - tfhd->body < 8 ||
-        tfdt->end - tfdt->body < 8 || trun->end - trun->body < 12 ||
-        find(header, trun->end, traf->end, "trun")) return {};
+    if (!tfhd || !tfdt || tfhd->end - tfhd->body < 8 || !decodeTime(header, *tfdt)) return {};
 
     const auto tfhdFlags = read32(header.data() + tfhd->body) & 0x00ffffff;
     if (tfhdFlags & 1) return {}; // absolute data offsets are not usable in a new file
@@ -332,6 +387,15 @@ std::optional<Fragment> mmtFragment(Bytes header, uint32_t videoTrackId) {
     size_t field = tfhd->body + 8 + (tfhdFlags & 2 ? 4 : 0);
     uint32_t defaultDuration = 0;
     uint32_t defaultSize = 0;
+    if (const auto initMoov = find(init, 0, init.size(), "moov")) {
+        if (const auto mvex = child(init, *initMoov, "mvex")) {
+            const auto trex = child(init, *mvex, "trex");
+            if (trex && trex->end - trex->body >= 24 && read32(init.data() + trex->body + 4) == trackId) {
+                defaultDuration = read32(init.data() + trex->body + 12);
+                defaultSize = read32(init.data() + trex->body + 16);
+            }
+        }
+    }
     if (tfhdFlags & 8) {
         if (field + 4 > tfhd->end) return {};
         defaultDuration = read32(header.data() + field);
@@ -341,43 +405,71 @@ std::optional<Fragment> mmtFragment(Bytes header, uint32_t videoTrackId) {
         if (field + 4 > tfhd->end) return {};
         defaultSize = read32(header.data() + field);
     }
-    const auto flags = read32(header.data() + trun->body) & 0x00ffffff;
-    const auto count = read32(header.data() + trun->body + 4);
-    if (!count || count > 10000 || !(flags & 1)) return {};
-    put32(header, trun->body + 8, header.size());
-    size_t pos = trun->body + 12 + (flags & 4 ? 4 : 0);
     Fragment result{};
     result.sequenceOffset = mfhd->body + 4;
     result.decodeOffset = tfdt->body + 4;
     result.wideTime = version == 1;
     result.mdatOffset = mdat->at;
-    for (unsigned i = 0; i < count; ++i) {
-        uint32_t duration = defaultDuration;
-        uint32_t size = defaultSize;
-        if (flags & 0x0100) {
-            if (pos + 4 > trun->end) return {};
-            duration = read32(header.data() + pos);
+    result.trackOffset = tfhd->body + 4;
+    uint64_t dataOffset = header.size();
+    next = traf->body;
+    while (auto run = box(header, next, traf->end)) {
+        next = run->end;
+        if (run->type != "trun") continue;
+        if (run->end - run->body < 8 || header[run->body] > 1) return {};
+        const auto flags = read32(header.data() + run->body) & 0x00ffffff;
+        const auto count = read32(header.data() + run->body + 4);
+        if (!count || count > 10000 - result.sampleSizes.size()) return {};
+        size_t pos = run->body + 8;
+        if (flags & 1) {
+            if (pos + 4 > run->end || dataOffset > INT32_MAX) return {};
+            put32(header, pos, dataOffset);
             pos += 4;
+        } else if (result.sampleSizes.empty()) {
+            return {}; // The first run needs a data offset to skip the new moof and mdat header.
         }
-        if (flags & 0x0200) {
-            if (pos + 4 > trun->end) return {};
-            size = read32(header.data() + pos);
-            pos += 4;
+        if (flags & 4) pos += 4;
+        for (unsigned i = 0; i < count; ++i) {
+            const size_t fields = 4 * (bool(flags & 0x0100) + bool(flags & 0x0200) +
+                                       bool(flags & 0x0400) + bool(flags & 0x0800));
+            if (pos > run->end || fields > run->end - pos) return {};
+            uint32_t duration = defaultDuration;
+            uint32_t size = defaultSize;
+            if (flags & 0x0100) {
+                duration = read32(header.data() + pos);
+                pos += 4;
+            }
+            if (flags & 0x0200) {
+                size = read32(header.data() + pos);
+                pos += 4;
+            }
+            if (flags & 0x0400) pos += 4;
+            int64_t composition = result.duration;
+            if (flags & 0x0800) {
+                const auto offset = read32(header.data() + pos);
+                composition += header[run->body] && offset > INT32_MAX ? int64_t(offset) - (int64_t(1) << 32)
+                                                                     : int64_t(offset);
+                pos += 4;
+            }
+            if (!duration || !size) return {};
+            result.firstPresentationOffset = result.sampleSizes.empty() ? composition :
+                std::min(result.firstPresentationOffset, composition);
+            result.duration += duration;
+            dataOffset += size;
+            result.sampleSizes.push_back(size);
         }
-        pos += (flags & 0x0400 ? 4 : 0) + (flags & 0x0800 ? 4 : 0);
-        if (!duration || !size || pos > trun->end) return {};
-        result.duration += duration;
-        result.sampleSizes.push_back(size);
     }
+    if (next != traf->end || result.sampleSizes.empty()) return {};
     result.header = std::move(header);
     return result;
 }
 
-bool Fragment::setTimeline(uint32_t sequence, uint64_t decodeTime) {
+bool Fragment::setTimeline(uint32_t sequence, uint64_t decodeTime, uint32_t track) {
     uint64_t size = 8;
     for (const auto n : sampleSizes) size += n;
     if (size > UINT32_MAX || (!wideTime && decodeTime > UINT32_MAX)) return false;
     put32(header, sequenceOffset, sequence);
+    put32(header, trackOffset, track);
     if (wideTime) {
         put32(header, decodeOffset, decodeTime >> 32);
         put32(header, decodeOffset + 4, decodeTime);

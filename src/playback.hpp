@@ -18,6 +18,6 @@ public:
 };
 
 std::unique_ptr<Playback> routePlayback(const Service& service, const WriteMedia& write);
-std::unique_ptr<Playback> mmtPlayback(const Service& service, const WriteMedia& write);
+std::unique_ptr<Playback> mmtPlayback(const Service& service, const WriteMedia& write, const std::string& caPath);
 
 }

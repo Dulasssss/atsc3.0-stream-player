@@ -135,7 +135,7 @@ struct TimescalePoint {
 
 std::optional<TimescalePoint> firstTime(const Rendition& rendition) {
     if (rendition.segments.empty()) return {};
-    const auto scale = routeTimescale(rendition.init, rendition.inputTrack);
+    const auto scale = trackTimescale(rendition.init, rendition.inputTrack);
     const auto ticks = routeDecodeTime(rendition.segments.begin()->second, rendition.inputTrack);
     if (!scale || !ticks) return {};
     return TimescalePoint{*ticks, *scale};
@@ -286,7 +286,7 @@ private:
                 video_.segments.size() < 3 && !drain) return;
             video_.outputTrack = video_.inputTrack;
             auto merged = audio_.segments.empty() ? std::nullopt :
-                mergeRouteInit(video_.init, audio_.init, audio_.inputTrack, audio_.outputTrack);
+                mergeTrackInit(video_.init, audio_.init, audio_.inputTrack, audio_.outputTrack);
             const auto videoStart = firstTime(video_);
             if (merged) {
                 const auto audioStart = firstTime(audio_);

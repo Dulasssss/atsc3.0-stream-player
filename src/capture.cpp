@@ -1,6 +1,11 @@
 #include "capture.hpp"
 
+#include "alp.hpp"
+#include "stltp.hpp"
+
+#include <algorithm>
 #include <arpa/inet.h>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -8,6 +13,7 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 
 #include "atsc3_lls.h"
 #include "atsc3_lls_slt_parser.h"
@@ -28,16 +34,41 @@ std::optional<uint32_t> address(const std::string& text) {
     return ntohl(value.s_addr);
 }
 
-Capture::Capture(const std::string& path) {
-    char error[PCAP_ERRBUF_SIZE]{};
-    handle_ = pcap_open_offline(path.c_str(), error);
-    if (!handle_) throw std::runtime_error(std::string("cannot open PCAP: ") + error);
-    if (pcap_datalink(handle_) != DLT_EN10MB) {
-        std::string link = std::to_string(pcap_datalink(handle_));
-        pcap_close(handle_);
-        handle_ = nullptr;
-        throw std::runtime_error("unsupported PCAP link type " + link + " (Ethernet required)");
+Capture::Capture(const std::string& path, const CaptureOptions& options) {
+    if (options.format == CaptureFormat::alp) {
+        rawAlp_.reset(std::fopen(path.c_str(), "rb"));
+        if (!rawAlp_) throw std::system_error(errno, std::generic_category(), "cannot open raw ALP file " + path);
+        alp_ = std::make_unique<AlpDecoder>();
+        return;
     }
+    char error[PCAP_ERRBUF_SIZE]{};
+    std::unique_ptr<pcap_t, decltype(&pcap_close)> input(pcap_open_offline(path.c_str(), error), pcap_close);
+    if (!input) throw std::runtime_error(std::string("cannot open PCAP: ") + error);
+    link_ = pcap_datalink(input.get());
+    switch (link_) {
+    case DLT_EN10MB:
+    case DLT_RAW:
+    case DLT_IPV4:
+        break;
+    case DLT_ATSC_ALP:
+        if (options.format == CaptureFormat::stltp) {
+            throw std::runtime_error("STLTP requires an Ethernet or raw IPv4 capture");
+        }
+        break;
+    default:
+        throw std::runtime_error("unsupported PCAP link type " + std::to_string(link_) +
+                                 " (expected Ethernet, raw IP, or ATSC ALP)");
+    }
+    if (link_ == DLT_ATSC_ALP || options.format == CaptureFormat::stltp) {
+        alp_ = std::make_unique<AlpDecoder>();
+    }
+    if (options.format == CaptureFormat::stltp) {
+        stltp_ = std::make_unique<StltpDecoder>(
+            [this](const uint8_t* bytes, size_t size, unsigned plp) { collectAlp(bytes, size, plp); },
+            options.stltpDestination);
+    }
+    handle_ = input.release();
+    seconds = 0.0;
 }
 
 Capture::~Capture() {
@@ -45,6 +76,11 @@ Capture::~Capture() {
 }
 
 bool Capture::next() {
+    if (rawAlp_) {
+        rawPacketSize_ = readAlpPacket(rawAlp_.get(), rawPacket_);
+        complete = rawPacketSize_ == 0;
+        return !complete;
+    }
     pcap_pkthdr* record = nullptr;
     int code = pcap_next_ex(handle_, &record, &bytes_);
     if (code == PCAP_ERROR_BREAK) {
@@ -55,42 +91,27 @@ bool Capture::next() {
     header_ = record;
     const double time = record->ts.tv_sec + record->ts.tv_usec / 1000000.0;
     if (!start_) start_ = time;
-    seconds = std::max(seconds, time - *start_);
+    seconds = std::max(*seconds, time - *start_);
     return true;
 }
 
 uint64_t Capture::offset() const {
-    const auto pos = ftello(pcap_file(handle_));
+    const auto pos = ftello(rawAlp_ ? rawAlp_.get() : pcap_file(handle_));
     return pos < 0 ? 0 : static_cast<uint64_t>(pos);
 }
 
-std::optional<Datagram> Capture::udp() {
-    ++stats.records;
-    const auto size = header_->caplen;
-    if (size < header_->len || size < 14) {
+static std::optional<Datagram> ipv4Udp(const uint8_t* ip, size_t size, CaptureStats& stats) {
+    if (size < 20) {
         ++stats.truncated;
         return {};
     }
-    if (read16(bytes_ + 12) != 0x0800) {
+    if (ip[0] >> 4 != 4 || ip[9] != 17 || (read16(ip + 6) & 0x3fff)) {
         ++stats.unsupported;
-        return {};
-    }
-    const uint8_t* ip = bytes_ + 14;
-    if (size < 34 || ip[0] >> 4 != 4) {
-        ++stats.truncated;
         return {};
     }
     const auto headerSize = size_t(ip[0] & 15) * 4;
     const auto total = size_t(read16(ip + 2));
-    if (headerSize < 20 || total < headerSize || size - 14 < total) {
-        ++stats.truncated;
-        return {};
-    }
-    if (ip[9] != 17 || (read16(ip + 6) & 0x3fff)) {
-        ++stats.unsupported;
-        return {};
-    }
-    if (total < headerSize + 8) {
+    if (headerSize < 20 || total < headerSize + 8 || size < total) {
         ++stats.truncated;
         return {};
     }
@@ -100,8 +121,68 @@ std::optional<Datagram> Capture::udp() {
         ++stats.truncated;
         return {};
     }
-    ++stats.udpPackets;
     return Datagram{read32(ip + 12), read32(ip + 16), read16(udp), read16(udp + 2), udp + 8, length - 8};
+}
+
+void Capture::collectAlp(const uint8_t* bytes, size_t size, std::optional<unsigned> plp) {
+    const auto result = alp_->consume(bytes, size, plp, [this](const uint8_t* ip, size_t length) {
+        if (length < 20 || read16(ip + 2) != length) {
+            ++stats.truncated;
+            return;
+        }
+        if (auto udp = ipv4Udp(ip, length, stats)) {
+            payloads_.emplace_back(udp->bytes, udp->bytes + udp->size);
+            udp->bytes = payloads_.back().data();
+            datagrams_.push_back(*udp);
+        }
+    });
+    if (result == AlpDecoder::Result::malformed) ++stats.truncated;
+    if (result == AlpDecoder::Result::unsupported) ++stats.unsupported;
+}
+
+static std::optional<size_t> ipv4Offset(const uint8_t* frame, size_t size, int link, CaptureStats& stats) {
+    if (link != DLT_EN10MB) return 0;
+    if (size < 14) {
+        ++stats.truncated;
+        return {};
+    }
+    auto type = read16(frame + 12);
+    size_t offset = 14;
+    while (type == 0x8100 || type == 0x88a8) {
+        if (size - offset < 4) {
+            ++stats.truncated;
+            return {};
+        }
+        type = read16(frame + offset + 2);
+        offset += 4;
+    }
+    if (type != 0x0800) {
+        ++stats.unsupported;
+        return {};
+    }
+    return offset;
+}
+
+const std::vector<Datagram>& Capture::datagrams() {
+    datagrams_.clear();
+    payloads_.clear();
+    ++stats.records;
+    const auto size = rawAlp_ ? rawPacketSize_ : header_->caplen;
+    if (rawAlp_) {
+        collectAlp(rawPacket_.data(), size, std::nullopt);
+    } else if (size < header_->len) {
+        ++stats.truncated;
+    } else if (link_ == DLT_ATSC_ALP) {
+        collectAlp(bytes_, size, std::nullopt);
+    } else if (const auto offset = ipv4Offset(bytes_, size, link_, stats)) {
+        const auto* ip = bytes_ + *offset;
+        if (const auto udp = ipv4Udp(ip, size - *offset, stats)) {
+            if (!stltp_) datagrams_.push_back(*udp);
+            else if (!stltp_->consume(ip, *udp)) ++stats.unsupported;
+        }
+    }
+    stats.udpPackets += datagrams_.size();
+    return datagrams_;
 }
 
 static std::optional<std::string> text(const char* value) {
@@ -132,7 +213,8 @@ Signaling::~Signaling() {
 
 bool Signaling::consume(const Datagram& packet) {
     if (packet.destination != 0xe000173c || packet.destinationPort != 4937) return false;
-    if (packet.size < 5 || (packet.bytes[0] != 1 && packet.bytes[0] != 0xfe)) return true;
+    if (packet.size < 5 || (packet.bytes[0] != SLT && packet.bytes[0] != CertificationData &&
+                            packet.bytes[0] != SignedMultiTable)) return true;
 
     auto& prior = lastTables_[{packet.bytes[0], packet.bytes[1]}];
     if (prior.size() == packet.size && std::memcmp(prior.data(), packet.bytes, packet.size) == 0) {
@@ -143,6 +225,14 @@ bool Signaling::consume(const Datagram& packet) {
     if (!data) throw std::bad_alloc();
     block_Write(data, packet.bytes, packet.size);
     block_Rewind(data);
+    if (packet.bytes[0] == CertificationData) {
+        if (auto* cdt = __lls_table_create(data)) {
+            // The fixed upstream revision frees a replacement CDT twice in its update dispatcher.
+            atsc3_lls_slt_monitor_update_latest_certification_data_table_from_lls_table(monitor_, cdt);
+        }
+        block_Destroy(&data);
+        return true;
+    }
     auto* table = lls_table_create_or_update_from_lls_slt_monitor(monitor_, data);
     block_Destroy(&data);
     auto* slt = atsc3_lls_table_find_slt_if_signedMultiTable(table);
@@ -160,6 +250,8 @@ bool Signaling::consume(const Datagram& packet) {
         if (entry->major_channel_no) service.major = entry->major_channel_no;
         if (entry->minor_channel_no) service.minor = entry->minor_channel_no;
         service.name = text(entry->short_service_name);
+        service.category = entry->service_category;
+        service.protectedComponents = entry->protected_flag;
         if (entry->atsc3_slt_broadcast_svc_signalling_v.count) {
             const auto* bootstrap = entry->atsc3_slt_broadcast_svc_signalling_v.data[0];
             service.protocol = bootstrap->sls_protocol;
@@ -178,15 +270,17 @@ std::vector<Service> Signaling::services() const {
     return result;
 }
 
-Scan scan(const std::string& path, std::optional<double> limit, bool (*cancelled)()) {
-    Capture capture(path);
+Scan scan(const std::string& path, const CaptureOptions& options, ScanLimit limit, bool (*cancelled)()) {
+    Capture capture(path, options);
     Signaling signaling;
-    while ((!cancelled || !cancelled()) && capture.next()) {
-        if (limit && capture.seconds > *limit) break;
-        if (auto packet = capture.udp()) signaling.consume(*packet);
+    while ((!cancelled || !cancelled()) && (!limit.records || capture.stats.records < *limit.records) &&
+           capture.next()) {
+        if (limit.seconds && capture.seconds && *capture.seconds > *limit.seconds) break;
+        for (const auto& packet : capture.datagrams()) signaling.consume(packet);
     }
-    return {signaling.services(), capture.stats, limit ? std::min(*limit, capture.seconds) : capture.seconds,
-            capture.complete};
+    auto seconds = capture.seconds;
+    if (limit.seconds && seconds) seconds = std::min(*limit.seconds, *seconds);
+    return {signaling.services(), capture.stats, seconds, capture.complete};
 }
 
 static std::string quote(const std::string& value) {
@@ -219,13 +313,15 @@ std::string json(const Scan& result) {
         out << "{\"bsid\":" << jsonValue(s.bsid) << ",\"serviceId\":" << s.id
             << ",\"major\":" << jsonValue(s.major) << ",\"minor\":" << jsonValue(s.minor)
             << ",\"name\":" << jsonValue(s.name)
+            << ",\"serviceCategory\":" << s.category
+            << ",\"protectedComponents\":" << (s.protectedComponents ? "true" : "false")
             << ",\"slsProtocol\":" << (s.protocol == 1 ? "\"ROUTE\"" : s.protocol == 2 ? "\"MMT\"" : "null")
             << ",\"destinationIp\":" << jsonValue(s.destination)
             << ",\"destinationPort\":" << jsonValue(s.port)
             << ",\"sourceIp\":" << jsonValue(s.source) << '}';
     }
     out << "],\"scanComplete\":" << (result.complete ? "true" : "false")
-        << ",\"scanSeconds\":" << std::fixed << std::setprecision(6) << result.seconds
+        << ",\"scanSeconds\":" << jsonValue(result.seconds)
         << ",\"packets\":{\"records\":" << result.stats.records
         << ",\"udp\":" << result.stats.udpPackets << ",\"unsupported\":" << result.stats.unsupported
         << ",\"truncated\":" << result.stats.truncated << "}}\n";

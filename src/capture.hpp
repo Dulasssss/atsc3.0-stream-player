@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstdio>
 #include <cstdint>
+#include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -28,25 +31,47 @@ struct CaptureStats {
     uint64_t udpPackets = 0;
 };
 
+enum class CaptureFormat { automatic, alp, stltp };
+struct StltpDestination {
+    uint32_t ip;
+    uint16_t port;
+};
+struct CaptureOptions {
+    CaptureFormat format = CaptureFormat::automatic;
+    std::optional<StltpDestination> stltpDestination;
+};
+class AlpDecoder;
+class StltpDecoder;
+
 class Capture {
 public:
-    explicit Capture(const std::string& path);
+    explicit Capture(const std::string& path, const CaptureOptions& options);
     ~Capture();
     Capture(const Capture&) = delete;
     Capture& operator=(const Capture&) = delete;
     bool next();
-    std::optional<Datagram> udp();
+    const std::vector<Datagram>& datagrams();
     uint64_t offset() const;
 
     CaptureStats stats;
-    double seconds = 0;
+    std::optional<double> seconds;
     bool complete = false;
 
 private:
+    void collectAlp(const uint8_t* bytes, size_t size, std::optional<unsigned> plp);
+
     pcap_t* handle_ = nullptr;
     const pcap_pkthdr* header_ = nullptr;
     const uint8_t* bytes_ = nullptr;
     std::optional<double> start_;
+    int link_ = 0;
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> rawAlp_{nullptr, std::fclose};
+    std::vector<uint8_t> rawPacket_;
+    size_t rawPacketSize_ = 0;
+    std::unique_ptr<AlpDecoder> alp_;
+    std::unique_ptr<StltpDecoder> stltp_;
+    std::vector<Datagram> datagrams_;
+    std::deque<std::vector<uint8_t>> payloads_;
 };
 
 struct Service {
@@ -55,6 +80,8 @@ struct Service {
     std::optional<unsigned> major;
     std::optional<unsigned> minor;
     std::optional<std::string> name;
+    unsigned category = 0;
+    bool protectedComponents = false;
     int protocol = 0;
     std::optional<std::string> destination;
     std::optional<unsigned> port;
@@ -81,10 +108,14 @@ private:
 struct Scan {
     std::vector<Service> services;
     CaptureStats stats;
-    double seconds;
+    std::optional<double> seconds;
     bool complete;
 };
-Scan scan(const std::string& path, std::optional<double> limit, bool (*cancelled)() = nullptr);
+struct ScanLimit {
+    std::optional<double> seconds;
+    std::optional<uint64_t> records;
+};
+Scan scan(const std::string& path, const CaptureOptions& options, ScanLimit limit, bool (*cancelled)() = nullptr);
 std::string json(const Scan& result);
 std::optional<uint32_t> address(const std::string& text);
 uint16_t read16(const uint8_t* bytes);

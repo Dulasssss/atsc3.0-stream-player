@@ -6,7 +6,6 @@ revision=879c7bad71739e81630e14db7fff627817919d19
 checksum=1cfd732c710b6783ffd85af092b77aaaabf39441ce9d64e7410a6dc7cc5cf4f7
 upstream="${LIBATSC3_SOURCE:-$project/third_party/libatsc3-pinned/src}"
 build="${ATSC3_BUILD_DIR:-$project/build}"
-desktop="${ATSC3_BUILD_DESKTOP:-ON}"
 jobs="${JOBS:-4}"
 
 if [[ ! -f "$upstream/makefile" && -n ${LIBATSC3_SOURCE:-} ]]; then
@@ -33,5 +32,5 @@ fi
 
 make -C "$upstream" -j "$jobs" libatsc3.o
 cmake -S "$project" -B "$build" -G Ninja \
-    -DLIBATSC3_SOURCE="$upstream" -DATSC3_BUILD_DESKTOP="$desktop" -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    -DLIBATSC3_SOURCE="$upstream" -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build "$build" -j "$jobs"
